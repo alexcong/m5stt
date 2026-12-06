@@ -1,0 +1,13 @@
+.pio/
+.vscode/
+*.bin
+*.elf
+*.map
+secrets.h
+include/secrets.h
+local_config.json
+.env
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
