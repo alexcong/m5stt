@@ -50,9 +50,17 @@ enum class ApiConnState : uint8_t {
     ERROR_NET
 };
 
+enum class WifiAuthType : uint8_t {
+    PSK = 0,       // Open (empty password) or WPA/WPA2/WPA3-PSK (password only)
+    EAP_PEAP = 1,  // WPA2-Enterprise PEAP (username + password)
+    EAP_TTLS = 2   // WPA2-Enterprise TTLS (username + password)
+};
+
 struct WifiCredSlot {
     char ssid[33];
-    char password[65];
+    char username[65];  // WPA2-Enterprise username/identity (unused for PSK/Open)
+    char password[65];  // PSK passphrase or EAP password
+    uint8_t authType;   // WifiAuthType (0..2)
 };
 
 static constexpr size_t MAX_WIFI_SLOTS = 3;
@@ -63,7 +71,7 @@ struct AppConfig {
     uint8_t authMode;               // AuthMode (0..3)
     char wsEndpoint[256];           // Full wss:// URL (without ?key=...)
     char restEndpoint[192];         // Base https://.../v1beta/models
-    char transcribeModel[64];       // e.g. gemini-3.5-transcribe-live
+    char transcribeModel[64];       // e.g. gemini-transcribe-live-1
     char translateModel[64];        // e.g. gemini-3.5-flash-lite
     char customVocab[256];          // Comma-separated biasing terms
     uint8_t dictationMode;          // DictationMode (0..1)

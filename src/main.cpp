@@ -12,6 +12,7 @@
 #include "display.h"
 #include "hardware.h"
 #include "keyboard.h"
+#include "settings_ui.h"
 #include "text_normalizer.h"
 #include "transcription.h"
 #include "translation.h"
@@ -37,6 +38,8 @@ bool g_activityEndSent = false;
 bool g_bleDroppedDuringTurn = false;
 bool g_hasPendingBleText = false;
 bool g_audioOverrunNoted = false;
+bool g_settingsOpenPending = false;
+bool g_pendingApiReconfigure = false;
 
 std::string g_interimText;
 std::string g_finalText;
@@ -123,7 +126,6 @@ void renderUi(bool force = false) {
     dm.bleConnected = BleHid::isConnected();
     dm.blePairingWindow = BleHid::isPairingWindowOpen();
     dm.wifiConnected = WifiManager::isConnected();
-    dm.apModeActive = WifiManager::isPortalActive();
     dm.apiState = g_wsConnectTaskRunning ? ApiConnState::CONNECTING : g_stt.state();
     dm.batteryPercent = g_cachedBatteryPct;
     dm.elapsedMs = millis() - g_stateEnteredMs;
@@ -136,13 +138,42 @@ void renderUi(bool force = false) {
                                  ? g_pendingBleText.c_str()
                                  : g_finalText.c_str());
     dm.statusLine = g_statusMsg;
-    dm.apSsid = WifiManager::portalSsid();
-    dm.apPassword = WifiManager::portalPassword();
-    dm.apIp = WifiManager::portalIp();
+    dm.config = &g_cfg;
     dm.freeHeapKb = g_metrics.freeHeap / 1024;
     dm.typingDelayMs = g_cfg.typingDelayMs;
 
     DisplayUI::render(dm, force);
+}
+
+void applyPendingApiReconfigure() {
+    if (g_wsConnectTaskRunning) return;
+    if (!g_pendingApiReconfigure && !SettingsUI::hasApiConfigChanged()) return;
+    SettingsUI::clearApiConfigChanged();
+    g_pendingApiReconfigure = false;
+    g_stt.configure(g_cfg, static_cast<DictationMode>(g_cfg.dictationMode));
+    g_stt.disconnect();
+    g_stt.clearIdleClosed();
+    g_stt.resetBackoff();
+}
+
+void openSettingsUiNow() {
+    g_settingsOpenPending = false;
+    g_stt.disconnect();
+    SettingsUI::enter(g_cfg);
+    setState(AppState::SETTINGS);
+    renderUi(true);
+}
+
+void closeSettingsUi() {
+    if (SettingsUI::hasApiConfigChanged()) {
+        g_pendingApiReconfigure = true;
+    }
+    SettingsUI::exit(g_cfg);
+    applyPendingApiReconfigure();
+    Hardware::setBrightness(g_cfg.displayBrightness);
+    KeyboardInput::suppressUntilRelease();
+    setState(AppState::IDLE);
+    renderUi(true);
 }
 
 void cancelActiveDictation() {
@@ -460,16 +491,16 @@ void pollSerialCli() {
                     "  ble                           - Show BLE HID status & bonds\n"
                     "  pair                          - Open 60s BLE pairing window\n"
                     "  connect                       - Test Gemini WSS connect (IDLE only)\n"
-                    "  set wifi <0-2> <ssid> <pass>  - Set Wi-Fi slot (not echoed)\n"
-                    "  set key <api_key_or_token>    - Set API key/token (not echoed)\n"
-                    "  set auth <0|1|2|3>            - 0=query, 1=header, 2=Bearer, 3=Token\n"
-                    "  set txmodel <model_id>        - Set Live transcription model\n"
-                    "  set trmodel <model_id>        - Set REST translation model\n"
-                    "  set mode <en|zh>              - Switch dictation mode\n"
-                    "  set nl <0|1|2>                - Newlines: 0=Space, 1=Shift+Enter, 2=Enter\n"
-                    "  set speed <ms>                - Set HID typing delay (4-80ms)\n"
-                    "  set logtx <0|1>               - Toggle transcript serial logging\n"
-                    "  portal <on|off>               - Toggle temporary WPA2 setup AP\n"
+                    "  set wifi <0-2> <ssid> [pass]               - Set PSK/Open Wi-Fi slot\n"
+                    "  set wifi-ent <0-2> <peap|ttls> <ssid> <u> <p> - Set Enterprise Wi-Fi slot\n"
+                    "  set key <api_key_or_token>                 - Set API key/token (not echoed)\n"
+                    "  set auth <0|1|2|3>                         - 0=query, 1=header, 2=Bearer, 3=Token\n"
+                    "  set txmodel <model_id>                     - Set Live transcription model\n"
+                    "  set trmodel <model_id>                     - Set REST translation model\n"
+                    "  set mode <en|zh>                           - Switch dictation mode\n"
+                    "  set nl <0|1|2>                             - Newlines: 0=Space, 1=Shift+Enter, 2=Enter\n"
+                    "  set speed <ms>                             - Set HID typing delay (4-80ms)\n"
+                    "  set logtx <0|1>                            - Toggle transcript serial logging\n"
                     "  save | reset | reboot");
             } else if (strcmp(lineBuf, "diag") == 0) {
                 Hardware::updateHeapMetrics(g_metrics, true);
@@ -526,18 +557,60 @@ void pollSerialCli() {
                     if (sp2) {
                         *sp2 = '\0';
                         sp2++;
-                        strncpy(g_cfg.wifi[slot].ssid, sp1, sizeof(g_cfg.wifi[slot].ssid) - 1);
-                        strncpy(g_cfg.wifi[slot].password, sp2, sizeof(g_cfg.wifi[slot].password) - 1);
+                    }
+                    const char* passArg = sp2 ? sp2 : "";
+                    if (!ConfigManager::isValidWifiPsk(passArg)) {
+                        Serial.println("[CLI] Invalid PSK: must be empty (open), 8-63 ASCII, or 64 hex chars.");
                     } else {
                         strncpy(g_cfg.wifi[slot].ssid, sp1, sizeof(g_cfg.wifi[slot].ssid) - 1);
-                        g_cfg.wifi[slot].password[0] = '\0';
+                        g_cfg.wifi[slot].ssid[sizeof(g_cfg.wifi[slot].ssid) - 1] = '\0';
+                        strncpy(g_cfg.wifi[slot].password, passArg, sizeof(g_cfg.wifi[slot].password) - 1);
+                        g_cfg.wifi[slot].password[sizeof(g_cfg.wifi[slot].password) - 1] = '\0';
+                        g_cfg.wifi[slot].username[0] = '\0';
+                        g_cfg.wifi[slot].authType = static_cast<uint8_t>(WifiAuthType::PSK);
+                        if (ConfigManager::save(g_cfg)) {
+                            WifiManager::connectSlot(static_cast<size_t>(slot));
+                            Serial.printf("[CLI] Wi-Fi slot %d updated & saved (ssid='%s', PSK/Open).\n",
+                                          slot, g_cfg.wifi[slot].ssid);
+                        } else {
+                            Serial.println("[CLI] ERROR: Failed to save Wi-Fi config to NVS.");
+                        }
                     }
-                    ConfigManager::save(g_cfg);
-                    WifiManager::requestReconnect();
-                    Serial.printf("[CLI] Wi-Fi slot %d updated & saved (ssid='%s').\n",
-                                  slot, g_cfg.wifi[slot].ssid);
                 } else {
-                    Serial.println("[CLI] Usage: set wifi <0-2> <ssid> <pass>");
+                    Serial.println("[CLI] Usage: set wifi <0-2> <ssid> [pass]");
+                }
+            } else if (strncmp(lineBuf, "set wifi-ent ", 13) == 0) {
+                char* p = lineBuf + 13;
+                int slot = atoi(p);
+                char* sp1 = strchr(p, ' ');
+                char* sp2 = sp1 ? strchr(sp1 + 1, ' ') : nullptr;
+                char* sp3 = sp2 ? strchr(sp2 + 1, ' ') : nullptr;
+                char* sp4 = sp3 ? strchr(sp3 + 1, ' ') : nullptr;
+                if (slot >= 0 && slot < static_cast<int>(MAX_WIFI_SLOTS) && sp1 && sp2 && sp3 && sp4) {
+                    *sp2 = '\0';
+                    *sp3 = '\0';
+                    *sp4 = '\0';
+                    const char* proto = sp1 + 1;
+                    const char* ssid = sp2 + 1;
+                    const char* user = sp3 + 1;
+                    const char* pass = sp4 + 1;
+                    WifiAuthType auth = (strcmp(proto, "ttls") == 0)
+                                            ? WifiAuthType::EAP_TTLS
+                                            : WifiAuthType::EAP_PEAP;
+                    strncpy(g_cfg.wifi[slot].ssid, ssid, sizeof(g_cfg.wifi[slot].ssid) - 1);
+                    g_cfg.wifi[slot].ssid[sizeof(g_cfg.wifi[slot].ssid) - 1] = '\0';
+                    strncpy(g_cfg.wifi[slot].username, user, sizeof(g_cfg.wifi[slot].username) - 1);
+                    g_cfg.wifi[slot].username[sizeof(g_cfg.wifi[slot].username) - 1] = '\0';
+                    strncpy(g_cfg.wifi[slot].password, pass, sizeof(g_cfg.wifi[slot].password) - 1);
+                    g_cfg.wifi[slot].password[sizeof(g_cfg.wifi[slot].password) - 1] = '\0';
+                    g_cfg.wifi[slot].authType = static_cast<uint8_t>(auth);
+                    ConfigManager::save(g_cfg);
+                    WifiManager::connectSlot(static_cast<size_t>(slot));
+                    Serial.printf("[CLI] Wi-Fi slot %d updated & saved (ssid='%s', %s).\n",
+                                  slot, g_cfg.wifi[slot].ssid,
+                                  auth == WifiAuthType::EAP_TTLS ? "TTLS" : "PEAP");
+                } else {
+                    Serial.println("[CLI] Usage: set wifi-ent <0-2> <peap|ttls> <ssid> <user> <pass>");
                 }
             } else if (strncmp(lineBuf, "set key ", 8) == 0) {
                 const char* key = lineBuf + 8;
@@ -560,20 +633,27 @@ void pollSerialCli() {
                     Serial.printf("[CLI] authMode=%d saved.\n", v);
                 }
             } else if (strncmp(lineBuf, "set txmodel ", 12) == 0) {
-                strncpy(g_cfg.transcribeModel, lineBuf + 12, sizeof(g_cfg.transcribeModel) - 1);
-                g_cfg.transcribeModel[sizeof(g_cfg.transcribeModel) - 1] = '\0';
-                ConfigManager::save(g_cfg);
-                if (!g_wsConnectTaskRunning) {
-                    g_stt.disconnect();
-                    g_stt.clearIdleClosed();
-                    g_stt.resetBackoff();
+                const char* m = lineBuf + 12;
+                if (!ConfigManager::isValidModelName(m)) {
+                    Serial.println("[CLI] Invalid model name (allowed: A-Z a-z 0-9 . _ / -).");
+                } else {
+                    strncpy(g_cfg.transcribeModel, m, sizeof(g_cfg.transcribeModel) - 1);
+                    g_cfg.transcribeModel[sizeof(g_cfg.transcribeModel) - 1] = '\0';
+                    ConfigManager::save(g_cfg);
+                    g_pendingApiReconfigure = true;
+                    applyPendingApiReconfigure();
+                    Serial.printf("[CLI] transcribeModel='%s' saved.\n", g_cfg.transcribeModel);
                 }
-                Serial.printf("[CLI] transcribeModel='%s' saved.\n", g_cfg.transcribeModel);
             } else if (strncmp(lineBuf, "set trmodel ", 12) == 0) {
-                strncpy(g_cfg.translateModel, lineBuf + 12, sizeof(g_cfg.translateModel) - 1);
-                g_cfg.translateModel[sizeof(g_cfg.translateModel) - 1] = '\0';
-                ConfigManager::save(g_cfg);
-                Serial.printf("[CLI] translateModel='%s' saved.\n", g_cfg.translateModel);
+                const char* m = lineBuf + 12;
+                if (!ConfigManager::isValidModelName(m)) {
+                    Serial.println("[CLI] Invalid model name (allowed: A-Z a-z 0-9 . _ / -).");
+                } else {
+                    strncpy(g_cfg.translateModel, m, sizeof(g_cfg.translateModel) - 1);
+                    g_cfg.translateModel[sizeof(g_cfg.translateModel) - 1] = '\0';
+                    ConfigManager::save(g_cfg);
+                    Serial.printf("[CLI] translateModel='%s' saved.\n", g_cfg.translateModel);
+                }
             } else if (strncmp(lineBuf, "set mode ", 9) == 0) {
                 if (strcmp(lineBuf + 9, "zh") == 0) {
                     g_cfg.dictationMode = static_cast<uint8_t>(DictationMode::MANDARIN_TO_ENGLISH);
@@ -601,23 +681,6 @@ void pollSerialCli() {
                 g_cfg.logTranscripts = (atoi(lineBuf + 10) != 0) ? 1 : 0;
                 ConfigManager::save(g_cfg);
                 Serial.printf("[CLI] logTranscripts=%u saved.\n", static_cast<unsigned>(g_cfg.logTranscripts));
-            } else if (strcmp(lineBuf, "portal on") == 0) {
-                if (!safeIdle) {
-                    Serial.println("[CLI] Busy: portal on only allowed in IDLE.");
-                } else {
-                    g_stt.disconnect();
-                    if (WifiManager::startConfigPortal(g_cfg)) {
-                        setState(AppState::SETTINGS);
-                        renderUi(true);
-                    }
-                }
-            } else if (strcmp(lineBuf, "portal off") == 0) {
-                WifiManager::stopConfigPortal();
-                WifiManager::requestReconnect();
-                if (g_state == AppState::SETTINGS) {
-                    setState(AppState::IDLE);
-                    renderUi(true);
-                }
             } else if (strcmp(lineBuf, "save") == 0) {
                 ConfigManager::save(g_cfg);
             } else if (strcmp(lineBuf, "reset") == 0) {
@@ -625,6 +688,7 @@ void pollSerialCli() {
                     Serial.println("[CLI] Busy: reset only allowed in IDLE.");
                 } else {
                     g_stt.disconnect();
+                    WifiManager::disconnect();
                     ConfigManager::resetDefaults(g_cfg);
                     Serial.println("[CLI] Config reset to defaults.");
                 }
@@ -684,10 +748,26 @@ void loop() {
     WifiManager::update(g_cfg);
     pollSerialCli();
 
-    // Refresh UI when a background WebSocket connect completes
+    // Free WSS TLS heap immediately when Wi-Fi drops (leaves headroom for EAP TLS handshake)
+    if (WifiManager::consumeDisconnectedEvent()) {
+        if (!g_wsConnectTaskRunning &&
+            g_state != AppState::RECORDING &&
+            g_state != AppState::FINALIZING) {
+            g_stt.disconnect();
+        }
+        renderUi(true);
+    }
+
+    // Refresh UI when a background WebSocket connect completes (and fulfill deferred actions)
     if (g_wsConnectDoneFlag) {
         g_wsConnectDoneFlag = false;
-        renderUi(true);
+        applyPendingApiReconfigure();
+        if (g_settingsOpenPending && !g_wsConnectTaskRunning && !Translator::isBusy() &&
+            (g_state == AppState::IDLE || g_state == AppState::COMPLETED || g_state == AppState::ERROR)) {
+            openSettingsUiNow();
+        } else {
+            renderUi(true);
+        }
     }
 
     // Handle BLE connect / disconnect transitions
@@ -705,19 +785,9 @@ void loop() {
         renderUi(true);
     }
 
-    // Handle config portal auto-close / config save
-    if (g_state == AppState::SETTINGS && !WifiManager::isPortalActive()) {
-        if (WifiManager::consumeConfigChangedFlag()) {
-            if (!g_wsConnectTaskRunning) {
-                g_stt.configure(g_cfg, static_cast<DictationMode>(g_cfg.dictationMode));
-                g_stt.disconnect();
-                g_stt.clearIdleClosed();
-                g_stt.resetBackoff();
-            }
-            Hardware::setBrightness(g_cfg.displayBrightness);
-        }
-        setState(AppState::IDLE, "Config saved");
-        renderUi(true);
+    // Update on-device Settings UI (async Wi-Fi scan completion, toast timer, live status)
+    if (g_state == AppState::SETTINGS) {
+        SettingsUI::update(g_cfg);
     }
 
     // Poll keyboard & push-to-talk (NEVER blocked by Wi-Fi or TLS connect!)
@@ -741,6 +811,18 @@ void loop() {
         }
     }
 
+    // Route UI keys to on-device Settings UI
+    if (g_state == AppState::SETTINGS && kev.uiKey.type != UiKeyType::NONE) {
+        SettingsUI::handleKey(g_cfg, kev.uiKey);
+        if (SettingsUI::hasApiConfigChanged()) {
+            g_pendingApiReconfigure = true;
+            applyPendingApiReconfigure();
+        }
+        if (SettingsUI::consumeCloseRequested()) {
+            closeSettingsUi();
+        }
+    }
+
     // Forward physical keyboard HID reports in IDLE mode (works even without Wi-Fi!)
     if (allowHidPassthrough && kev.hasHidReport && g_state == AppState::IDLE) {
         BleHid::sendReport(kev.hidReport);
@@ -749,14 +831,10 @@ void loop() {
     // Handle global control hotkeys
     switch (kev.action) {
         case ControlAction::CANCEL:
+            g_settingsOpenPending = false;
             if (g_state == AppState::RECORDING || g_state == AppState::FINALIZING ||
                 g_state == AppState::TRANSLATING) {
                 cancelActiveDictation();
-            } else if (g_state == AppState::SETTINGS) {
-                WifiManager::stopConfigPortal();
-                WifiManager::requestReconnect();
-                setState(AppState::IDLE);
-                renderUi(true);
             } else if (g_state == AppState::RETRY_CONFIRM ||
                        g_state == AppState::BLE_PENDING_CONFIRM) {
                 if (g_state == AppState::BLE_PENDING_CONFIRM) {
@@ -794,18 +872,18 @@ void loop() {
 
         case ControlAction::TOGGLE_SETTINGS:
             if (g_state == AppState::SETTINGS) {
-                WifiManager::stopConfigPortal();
-                WifiManager::requestReconnect();
-                setState(AppState::IDLE);
-                renderUi(true);
+                closeSettingsUi();
             } else if ((g_state == AppState::IDLE || g_state == AppState::COMPLETED ||
                         g_state == AppState::ERROR) &&
                        !Translator::isBusy()) {
                 waitForWsConnectTask(4000);
-                g_stt.disconnect();
-                if (WifiManager::startConfigPortal(g_cfg)) {
-                    setState(AppState::SETTINGS);
+                if (g_wsConnectTaskRunning) {
+                    // Never race an active worker task; enter Settings as soon as it finishes
+                    g_settingsOpenPending = true;
+                    setState(g_state, "Waiting for API connect...");
                     renderUi(true);
+                } else {
+                    openSettingsUiNow();
                 }
             }
             break;

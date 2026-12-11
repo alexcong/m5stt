@@ -1,4 +1,5 @@
 #include "display.h"
+#include "settings_ui.h"
 
 #include <Arduino.h>
 #include <M5Cardputer.h>
@@ -28,7 +29,6 @@ struct CachedState {
     bool bleConnected = false;
     bool blePairingWindow = false;
     bool wifiConnected = false;
-    bool apModeActive = false;
     ApiConnState apiState = ApiConnState::DISCONNECTED;
     int batteryPercent = -1;
     uint32_t freeHeapKb = 0;
@@ -85,8 +85,8 @@ void drawTopBar(const DisplayModel& m) {
     d.setTextColor(m.bleConnected ? COL_ACCENT : (m.blePairingWindow ? COL_WARN : COL_MUTED), COL_BAR);
     d.drawString(m.bleConnected ? "BLE:OK" : (m.blePairingWindow ? "BLE:PR" : "BLE:--"), 4, 6);
 
-    d.setTextColor(m.wifiConnected ? COL_OK : (m.apModeActive ? COL_WARN : COL_MUTED), COL_BAR);
-    d.drawString(m.apModeActive ? "AP:ON" : (m.wifiConnected ? "WiFi:OK" : "WiFi:--"), 52, 6);
+    d.setTextColor(m.wifiConnected ? COL_OK : COL_MUTED, COL_BAR);
+    d.drawString(m.wifiConnected ? "WiFi:OK" : "WiFi:--", 52, 6);
 
     d.setTextColor(apiColor(m.apiState), COL_BAR);
     d.drawString(apiShortLabel(m.apiState), 106, 6);
@@ -233,9 +233,10 @@ void init() {
 void render(const DisplayModel& m, bool forceFullRedraw) {
     uint32_t now = millis();
     bool stateChanged = (!s_prev.initialized || m.state != s_prev.state);
+    bool settingsDirty = (m.state == AppState::SETTINGS && SettingsUI::isDirty());
 
-    // Rate-limit periodic non-forced refreshes to ~12 Hz (80ms)
-    if (!forceFullRedraw && !stateChanged && (now - s_lastTickMs < 80)) {
+    // Rate-limit periodic non-forced refreshes to ~12 Hz (80ms), except instant UI input in SETTINGS
+    if (!forceFullRedraw && !stateChanged && !settingsDirty && (now - s_lastTickMs < 80)) {
         return;
     }
     s_lastTickMs = now;
@@ -244,7 +245,6 @@ void render(const DisplayModel& m, bool forceFullRedraw) {
                        m.bleConnected != s_prev.bleConnected ||
                        m.blePairingWindow != s_prev.blePairingWindow ||
                        m.wifiConnected != s_prev.wifiConnected ||
-                       m.apModeActive != s_prev.apModeActive ||
                        m.apiState != s_prev.apiState ||
                        m.batteryPercent != s_prev.batteryPercent;
 
@@ -278,7 +278,7 @@ void render(const DisplayModel& m, bool forceFullRedraw) {
                            m.state == AppState::FINALIZING ||
                            m.state == AppState::TRANSLATING);
 
-    if (!topBarDirty && !needFullBody && !idleFooterDirty && !isDynamicState) {
+    if (!topBarDirty && !needFullBody && !idleFooterDirty && !isDynamicState && !settingsDirty) {
         return;  // Nothing changed -> zero SPI writes, zero flicker!
     }
 
@@ -290,9 +290,18 @@ void render(const DisplayModel& m, bool forceFullRedraw) {
         s_prev.bleConnected = m.bleConnected;
         s_prev.blePairingWindow = m.blePairingWindow;
         s_prev.wifiConnected = m.wifiConnected;
-        s_prev.apModeActive = m.apModeActive;
         s_prev.apiState = m.apiState;
         s_prev.batteryPercent = m.batteryPercent;
+    }
+
+    if (m.state == AppState::SETTINGS) {
+        s_prev.state = m.state;
+        if (m.config && (needFullBody || settingsDirty)) {
+            SettingsUI::render(*m.config, needFullBody);
+        }
+        s_prev.initialized = true;
+        d.endWrite();
+        return;
     }
 
     if (needFullBody) {
@@ -386,26 +395,8 @@ void render(const DisplayModel& m, bool forceFullRedraw) {
                 d.drawString("Press Esc, Fn+S, or wait...", 8, 118);
                 break;
 
-            case AppState::SETTINGS: {
-                d.setTextSize(2);
-                d.setTextDatum(TL_DATUM);
-                d.setTextColor(COL_WARN, COL_BG);
-                d.drawString("SETUP PORTAL", 8, 24);
-                d.setTextSize(1);
-                d.setTextColor(COL_FG, COL_BG);
-                char line1[48], line2[48], line3[48];
-                snprintf(line1, sizeof(line1), "SSID: %s", safeStr(m.apSsid));
-                snprintf(line2, sizeof(line2), "Pass: %s", safeStr(m.apPassword));
-                snprintf(line3, sizeof(line3), "URL:  http://%s", m.apIp && m.apIp[0] ? m.apIp : "192.168.4.1");
-                d.drawString(line1, 8, 50);
-                d.setTextColor(COL_ACCENT, COL_BG);
-                d.drawString(line2, 8, 66);
-                d.setTextColor(COL_FG, COL_BG);
-                d.drawString(line3, 8, 82);
-                d.setTextColor(COL_MUTED, COL_BG);
-                d.drawString("Press Esc or Fn+S to close", 8, 114);
+            case AppState::SETTINGS:
                 break;
-            }
 
             case AppState::RETRY_CONFIRM:
             case AppState::BLE_PENDING_CONFIRM:

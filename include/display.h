@@ -8,7 +8,6 @@ struct DisplayModel {
     DictationMode mode = DictationMode::ENGLISH_SMART;
     bool bleConnected = false;
     bool wifiConnected = false;
-    bool apModeActive = false;
     ApiConnState apiState = ApiConnState::DISCONNECTED;
     int batteryPercent = 0;
     uint32_t elapsedMs = 0;
@@ -17,9 +16,7 @@ struct DisplayModel {
     const char* interimText = "";
     const char* finalPreview = "";
     const char* statusLine = "";
-    const char* apSsid = "";
-    const char* apPassword = "";
-    const char* apIp = "";
+    const AppConfig* config = nullptr;
     bool blePairingWindow = false;
     uint32_t freeHeapKb = 0;
     uint16_t typingDelayMs = 12;
